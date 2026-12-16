@@ -173,3 +173,14 @@ select {
 .crt-screen {
   animation: crt-flicker 5s infinite;
 }
+/* Checkerboard behind output so transparent pixels are visible */
+.checkerboard {
+  background-color: #1f2937;
+  background-image:
+    linear-gradient(45deg, #374151 25%, transparent 25%),
+    linear-gradient(-45deg, #374151 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #374151 75%),
+    linear-gradient(-45deg, transparent 75%, #374151 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}

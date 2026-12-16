@@ -1,33 +1,122 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import './index.css';
 
-// Import transformation functions
-import { 
-  applyGrayscale, 
-  applyThreshold, 
-  applyInvert,
-  applyContrast,
-  applyBrightness,
-  applySharpen,
-  applyColorTransparency,
-  applySobelEdgeDetection,
-  applyCannyEdgeDetection,
-  applySegmentation,
-  applyRotation
-} from './utils/transformationFunctions';
+import { normalizeAngle } from './utils/transformationFunctions';
+import {
+  ALGORITHMS,
+  algorithmLabel,
+  applyStep,
+  runPipeline,
+  imageToImageData,
+  describeParams
+} from './utils/pipeline';
+import { GlitchOverlay, CrtOverlay } from './components/Effects';
 
+// Which parameters each algorithm uses (everything else is ignored when saving a step)
+const PARAM_KEYS = {
+  threshold: ['thresholdValue'],
+  canny: ['cannyLow', 'cannyHigh'],
+  segmentation: ['segmentTolerance', 'segmentMinSize', 'colorScheme'],
+  contrast: ['contrastValue'],
+  brightness: ['brightnessValue'],
+  sharpen: ['sharpnessValue'],
+  transparency: ['selectedColor', 'toleranceValue'],
+  rotation: ['rotationAngle']
+};
+
+const COLOR_SCHEMES = [
+  { value: 'rainbow', label: 'Rainbow' },
+  { value: 'pastel', label: 'Pastel' },
+  { value: 'grayscale', label: 'Grayscale' },
+  { value: 'highContrast', label: 'High Contrast' }
+];
+
+const PREVIEW_DEBOUNCE_MS = 150;
+// Too slow on large photos to re-run on every slider change: previewed on demand instead
+const MANUAL_PREVIEW = new Set(['segmentation']);
+const EFFECTS_STORAGE_KEY = 'image-transformer:effects';
+
+const prefersReducedMotion = () =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const initialEffectsEnabled = () => {
+  try {
+    const stored = window.localStorage.getItem(EFFECTS_STORAGE_KEY);
+    if (stored === 'on') return true;
+    if (stored === 'off') return false;
+  } catch (e) {
+    // localStorage unavailable (private mode etc.) - fall through to default
+  }
+  return !prefersReducedMotion();
+};
+
+/** Draws an ImageData into a visible canvas. Optional onPick reports the clicked pixel colour. */
+const ImageCanvas = ({ imageData, className, style, onPick }) => {
+  const ref = useRef(null);
+
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas || !imageData) return;
+    canvas.width = imageData.width;
+    canvas.height = imageData.height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) ctx.putImageData(imageData, 0, 0);
+  }, [imageData]);
+
+  const handleClick = (e) => {
+    if (!onPick || !imageData) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.min(imageData.width - 1, Math.floor((e.clientX - rect.left) * (imageData.width / rect.width)));
+    const y = Math.min(imageData.height - 1, Math.floor((e.clientY - rect.top) * (imageData.height / rect.height)));
+    const i = (y * imageData.width + x) * 4;
+    onPick({ r: imageData.data[i], g: imageData.data[i + 1], b: imageData.data[i + 2] });
+  };
+
+  return <canvas ref={ref} className={className} style={style} onClick={onPick ? handleClick : undefined} />;
+};
+
+const Slider = ({ label, value, min, max, onChange }) => (
+  <div className="mb-3">
+    <div className="flex justify-between text-xs mb-1">
+      <span>{label}: {value}</span>
+      <span>[{min}:{max}]</span>
+    </div>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      value={value}
+      aria-label={label}
+      onChange={(e) => onChange(parseInt(e.target.value, 10))}
+      className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
+    />
+  </div>
+);
+
+const smallButton = 'px-2 py-1 text-xs bg-black hover:bg-gray-800 text-green-400 border border-green-500';
 
 const App = () => {
-  // State for images and transformations
+  // Source image
   const [originalImage, setOriginalImage] = useState(null);
-  const [processedImage, setProcessedImage] = useState(null);
+  const [fileName, setFileName] = useState('image');
+  const [activeTransforms, setActiveTransforms] = useState([]);
+
+  // Visual effects
+  const [effectsEnabled, setEffectsEnabled] = useState(initialEffectsEnabled);
   const [glitchEffect, setGlitchEffect] = useState(false);
   const [glitchIntensity, setGlitchIntensity] = useState(0);
-  const [activeTransforms, setActiveTransforms] = useState([]);
-  const [rotationAngle, setRotationAngle] = useState(0);
-  
-  // State for algorithm and parameters
-  const [currentAlgorithm, setCurrentAlgorithm] = useState('grayscale');
+
+  // Viewer
+  const [livePreview, setLivePreview] = useState(true);
+  const [zoomMode, setZoomMode] = useState('fit'); // 'fit' | 'actual'
+  const [showingOriginal, setShowingOriginal] = useState(false);
+  const [manualPreviewKey, setManualPreviewKey] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  // Algorithm and parameters ('' = nothing selected, so loading an image doesn't preview anything)
+  const [currentAlgorithm, setCurrentAlgorithm] = useState('');
   const [thresholdValue, setThresholdValue] = useState(128);
   const [cannyLow, setCannyLow] = useState(50);
   const [cannyHigh, setCannyHigh] = useState(150);
@@ -39,9 +128,9 @@ const App = () => {
   const [sharpnessValue, setSharpnessValue] = useState(5);
   const [toleranceValue, setToleranceValue] = useState(30);
   const [selectedColor, setSelectedColor] = useState(null);
+  const [rotationAngle, setRotationAngle] = useState(0);
   const [showColorPicker, setShowColorPicker] = useState(false);
-  
-  // State for console log
+
   const [consoleLog, setConsoleLog] = useState([
     'SYSTEM INITIALIZED',
     'CYBERGRID IMAGE MATRIX v3.1.4',
@@ -49,345 +138,187 @@ const App = () => {
     'NEURAL FILTERS READY',
     'AWAITING INPUT...'
   ]);
-  
-  // Canvas references
-  const canvasRef = useRef(null);
-  const processedCanvasRef = useRef(null);
-  
-  // Algorithm options
-  const algorithmOptions = [
-    { value: 'grayscale', label: 'Grayscale' },
-    { value: 'threshold', label: 'Threshold' },
-    { value: 'edges', label: 'Edge Detection' },
-    { value: 'canny', label: 'Canny Edge' },
-    { value: 'segmentation', label: 'Segmentation' },
-    { value: 'contrast', label: 'Contrast' },
-    { value: 'brightness', label: 'Brightness' },
-    { value: 'sharpen', label: 'Sharpen' },
-    { value: 'invert', label: 'Invert Colors' },
-    { value: 'transparency', label: 'Color Transparency' },
-	{ value: 'rotation', label: 'Rotate Image' }
-  ];
-  
-  // Color scheme options
-  const colorSchemeOptions = [
-    { value: 'rainbow', label: 'Rainbow' },
-    { value: 'pastel', label: 'Pastel' },
-    { value: 'grayscale', label: 'Grayscale' },
-    { value: 'highContrast', label: 'High Contrast' }
-  ];
-  
-  // Advanced glitch effects with keyframes
+  const consoleRef = useRef(null);
+
+  const addLog = (message) => setConsoleLog(prev => [...prev, message]);
+
   useEffect(() => {
-    // Add keyframe animations to the document
-    const style = document.createElement('style');
-    style.textContent = `
-      @keyframes scan-line-move {
-        0% { transform: translateY(0) scaleY(1); }
-        50% { transform: translateY(${(Math.random() - 0.5) * 30}px) scaleY(${1 + Math.random() * 4}); }
-        100% { transform: translateY(0) scaleY(1); }
-      }
-      
-      @keyframes block-glitch {
-        0% { transform: translate(-50%, -50%) skew(0deg, 0deg); }
-        25% { transform: translate(-50%, -50%) skew(${(Math.random() - 0.5) * 60}deg, ${(Math.random() - 0.5) * 30}deg); }
-        50% { transform: translate(-50%, -50%) skew(${(Math.random() - 0.5) * 60}deg, ${(Math.random() - 0.5) * 30}deg); }
-        75% { transform: translate(-50%, -50%) skew(${(Math.random() - 0.5) * 60}deg, ${(Math.random() - 0.5) * 30}deg); }
-        100% { transform: translate(-50%, -50%) skew(0deg, 0deg); }
-      }
-      
-      @keyframes vertical-hold {
-        0% { transform: translateY(0); }
-        25% { transform: translateY(${(Math.random() - 0.5) * 200}px); }
-        50% { transform: translateY(${(Math.random() - 0.5) * 150}px); }
-        75% { transform: translateY(${(Math.random() - 0.5) * 100}px); }
-        100% { transform: translateY(0); }
-      }
-      
-      @keyframes text-displacement {
-        0% { opacity: 0; transform: translate(0, 0) scale(1); }
-        25% { opacity: 0.8; transform: translate(${(Math.random() - 0.5) * 50}px, ${(Math.random() - 0.5) * 50}px) scale(${0.9 + Math.random() * 0.3}); }
-        75% { opacity: 0.8; transform: translate(${(Math.random() - 0.5) * 50}px, ${(Math.random() - 0.5) * 50}px) scale(${0.9 + Math.random() * 0.3}); }
-        100% { opacity: 0; transform: translate(0, 0) scale(1); }
-      }
-      
-      @keyframes wave-distortion {
-        0% { background-position: 0% 0%; }
-        50% { background-position: ${Math.random() * 100}% ${Math.random() * 100}%; }
-        100% { background-position: 0% 0%; }
-      }
-    `;
-    document.head.appendChild(style);
-    
-    // Dramatic CRT screen glitch effect
+    if (consoleRef.current) consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
+  }, [consoleLog]);
+
+  // ---- Effects ----------------------------------------------------------
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(EFFECTS_STORAGE_KEY, effectsEnabled ? 'on' : 'off');
+    } catch (e) {
+      // ignore
+    }
+    if (!effectsEnabled) {
+      setGlitchEffect(false);
+      return undefined;
+    }
     const glitchInterval = setInterval(() => {
       if (Math.random() > 0.75) {
         setGlitchEffect(true);
-        setGlitchIntensity(Math.random() * 0.8 + 0.2); // Between 0.2 and 1.0
+        setGlitchIntensity(Math.random() * 0.8 + 0.2);
         setTimeout(() => setGlitchEffect(false), 150 + Math.random() * 350);
       }
     }, 4000);
-    
-    return () => {
-      clearInterval(glitchInterval);
-      document.head.removeChild(style);
-    };
-  }, []);
-  
-  // Add message to console log
-  const addLog = (message) => {
-    setConsoleLog(prev => [...prev, message]);
+    return () => clearInterval(glitchInterval);
+  }, [effectsEnabled]);
+
+  const triggerGlitch = () => {
+    if (!effectsEnabled) return;
+    setGlitchEffect(true);
+    setGlitchIntensity(Math.random() * 0.6 + 0.4);
+    setTimeout(() => setGlitchEffect(false), 300);
   };
-  
-  // Handle image upload
-  const handleImageUpload = (e) => {
-    const file = e.target.files[0];
-    if (file) {
-      addLog(`FILE_ACQUIRED: ${file.name}`);
-      
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const img = new Image();
-        img.onload = () => {
-          setOriginalImage(img);
-          setProcessedImage(null); // Reset processed image
-          setActiveTransforms([]); // Reset transformations
-          addLog(`DIMENSIONS: ${img.width}x${img.height}px`);
-          addLog('IMAGE ACQUISITION COMPLETE');
-        };
-        img.src = event.target.result;
-      };
-      reader.readAsDataURL(file);
+
+  // ---- Pipeline ---------------------------------------------------------
+
+  // Pixels of the uploaded image
+  const sourceData = useMemo(
+    () => (originalImage ? imageToImageData(originalImage) : null),
+    [originalImage]
+  );
+
+  // Result of all applied steps (recomputed from scratch whenever the step list changes)
+  const committedData = useMemo(
+    () => (sourceData ? runPipeline(sourceData, activeTransforms) : null),
+    [sourceData, activeTransforms]
+  );
+
+  const allParams = useMemo(() => ({
+    thresholdValue, cannyLow, cannyHigh, segmentTolerance, segmentMinSize, colorScheme,
+    contrastValue, brightnessValue, sharpnessValue, toleranceValue, selectedColor, rotationAngle
+  }), [thresholdValue, cannyLow, cannyHigh, segmentTolerance, segmentMinSize, colorScheme,
+    contrastValue, brightnessValue, sharpnessValue, toleranceValue, selectedColor, rotationAngle]);
+
+  // The step currently being configured (not yet applied)
+  const draft = useMemo(() => {
+    const params = {};
+    (PARAM_KEYS[currentAlgorithm] || []).forEach(k => { params[k] = allParams[k]; });
+    return { type: currentAlgorithm, params };
+  }, [currentAlgorithm, allParams]);
+
+  // Debounce so dragging a slider doesn't recompute on every tick
+  const [debouncedDraft, setDebouncedDraft] = useState(draft);
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedDraft(draft), PREVIEW_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [draft]);
+
+  const draftRunnable = currentAlgorithm !== '' &&
+    !(currentAlgorithm === 'transparency' && !selectedColor);
+
+  const draftKey = JSON.stringify(draft);
+  const isManualPreview = MANUAL_PREVIEW.has(currentAlgorithm);
+
+  const previewData = useMemo(() => {
+    if (!committedData || !draftRunnable) return null;
+    if (MANUAL_PREVIEW.has(draft.type)) {
+      // Only show a preview the user asked for, and only while its settings are unchanged
+      return manualPreviewKey === draftKey ? applyStep(committedData, draft.type, draft.params) : null;
     }
+    if (!livePreview) return null;
+    // Ignore a stale debounced draft from a different algorithm (e.g. right after applying)
+    if (debouncedDraft.type !== currentAlgorithm) return null;
+    return applyStep(committedData, debouncedDraft.type, debouncedDraft.params);
+  }, [livePreview, committedData, draftRunnable, debouncedDraft, currentAlgorithm, draft, draftKey, manualPreviewKey]);
+
+  // Heavy recomputes block the main thread: flag busy, let the label paint, then do the work.
+  // Busy clears once the resulting image has been computed.
+  const runBusy = (fn) => {
+    setBusy(true);
+    setTimeout(fn, 30);
   };
-  
-  // Handle picking a color from the image
+  useEffect(() => { setBusy(false); }, [committedData, previewData]);
+
+  const isPreviewing = previewData !== null;
+  const outputData = showingOriginal ? sourceData : (previewData || committedData);
+
+  // ---- Handlers ---------------------------------------------------------
+
+  const loadFile = useCallback((file) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    setConsoleLog(prev => [...prev, `FILE_ACQUIRED: ${file.name}`]);
+    setFileName(file.name.replace(/\.[^.]+$/, '') || 'image');
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new Image();
+      img.onload = () => {
+        setOriginalImage(img);
+        setActiveTransforms([]);
+        setCurrentAlgorithm('');
+        setConsoleLog(prev => [...prev, `DIMENSIONS: ${img.width}x${img.height}px`, 'IMAGE ACQUISITION COMPLETE']);
+      };
+      img.src = event.target.result;
+    };
+    reader.readAsDataURL(file);
+  }, []);
+
+  const handleImageUpload = (e) => {
+    loadFile(e.target.files[0]);
+    e.target.value = ''; // allow re-selecting the same file
+  };
+
   const handlePickColor = (color) => {
-    setSelectedColor({...color}); // Create a copy of the color object
+    setSelectedColor({ ...color });
     setShowColorPicker(false);
     addLog(`Selected color: RGB(${color.r}, ${color.g}, ${color.b})`);
   };
-  
-  // Apply transformations
-  const applyTransform = () => {
-    if (!originalImage) return;
-    
-    // Get the starting image (either original or last processed)
-    const sourceCanvas = activeTransforms.length > 0 ? processedCanvasRef.current : null;
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d');
-    
-    // Set canvas dimensions
-    canvas.width = originalImage.width;
-    canvas.height = originalImage.height;
-    
-    // Draw source image to canvas
-    if (sourceCanvas) {
-      ctx.drawImage(sourceCanvas, 0, 0);
-    } else {
-      ctx.drawImage(originalImage, 0, 0);
-    }
-    
-    // Get image data for processing
-    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    
-    // Process based on current algorithm
-    let processedData;
-    
-    switch(currentAlgorithm) {
-		case 'grayscale':
-			processedData = applyGrayscale(imageData);
-			break;
-		case 'threshold':
-			processedData = applyThreshold(imageData, thresholdValue);
-			break;
-		case 'edges':
-			processedData = applySobelEdgeDetection(imageData);
-			break;
-		case 'canny':
-			processedData = applyCannyEdgeDetection(imageData, cannyLow, cannyHigh);
-			break;
-		case 'segmentation':
-			processedData = applySegmentation(imageData, segmentTolerance, segmentMinSize, colorScheme);
-			break;
-		case 'contrast':
-			processedData = applyContrast(imageData, contrastValue);
-			break;
-		case 'brightness':
-			processedData = applyBrightness(imageData, brightnessValue);
-			break;
-		case 'sharpen':
-			processedData = applySharpen(imageData, sharpnessValue);
-			break;
-		case 'invert':
-			processedData = applyInvert(imageData);
-			break;
-		case 'transparency':
-			if (selectedColor) {
-				processedData = applyColorTransparency(imageData, selectedColor, toleranceValue);
-			} else {
-				processedData = imageData; // No color selected
-			}
-			break;
-		case 'rotation':
-			processedData = applyRotation(imageData, rotationAngle);
-			break;
-      	default:
-        	processedData = imageData;
-    }
-    
-    // Display the result
-    const processedCanvas = processedCanvasRef.current;
-    processedCanvas.width = canvas.width;
-    processedCanvas.height = canvas.height;
-    const processedCtx = processedCanvas.getContext('2d');
-    processedCtx.putImageData(processedData, 0, 0);
-    
-    setProcessedImage(processedCanvas.toDataURL('image/png'));
-    
-    // Add to active transforms
-    const algorithm = algorithmOptions.find(a => a.value === currentAlgorithm);
-    setActiveTransforms(prev => [...prev, { 
-      type: currentAlgorithm, 
-      label: algorithm ? algorithm.label : currentAlgorithm,
-      params: { 
-        thresholdValue, cannyLow, cannyHigh, segmentTolerance, colorScheme,
-        contrastValue, brightnessValue, sharpnessValue, 
-        selectedColor: selectedColor ? {...selectedColor} : null, // Create a deep copy of the color object
-        toleranceValue, rotationAngle
-      }
-    }]);
-    
-    addLog(`EXECUTING: ${currentAlgorithm.toUpperCase()}_TRANSFORM`);
-    
-    // Trigger enhanced glitch effect
-    setGlitchEffect(true);
-    setGlitchIntensity(Math.random() * 0.6 + 0.4); // Between 0.4 and 1.0
-    setTimeout(() => setGlitchEffect(false), 300);
-  };
-  
-  // Remove a transformation and reprocess the image
-  const removeTransform = (index) => {
-    addLog(`REMOVING: ${activeTransforms[index].type.toUpperCase()}_TRANSFORM`);
-    
-    // Update active transforms by removing the specified transform
-    setActiveTransforms(prev => prev.filter((_, i) => i !== index));
-    
-    // Reapply all remaining transforms from scratch
-    reapplyAllTransforms(index);
-  };
-  
-  // Reapply all transformations from the beginning up to a specific index
-  const reapplyAllTransforms = (removedIndex) => {
-    if (!originalImage) return;
-    
-    // Start with the original image
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d');
-    canvas.width = originalImage.width;
-    canvas.height = originalImage.height;
-    ctx.drawImage(originalImage, 0, 0);
-    
-    // Get initial image data
-    let currentImageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    
-    // Filter out the transform to be removed
-    const remainingTransforms = activeTransforms.filter((_, i) => i !== removedIndex);
-    
-    // If no transforms left, reset to original image
-    if (remainingTransforms.length === 0) {
-      setProcessedImage(null);
-      return;
-    }
-    
-    // Apply each transform in sequence
-    for (let i = 0; i < remainingTransforms.length; i++) {
-      const transform = remainingTransforms[i];
-      const params = transform.params;
-      
-      // Apply the appropriate transformation
-      switch(transform.type) {
-        case 'grayscale':
-          currentImageData = applyGrayscale(currentImageData);
-          break;
-        case 'threshold':
-          currentImageData = applyThreshold(currentImageData, params.thresholdValue);
-          break;
-        case 'edges':
-          currentImageData = applySobelEdgeDetection(currentImageData);
-          break;
-        case 'canny':
-          currentImageData = applyCannyEdgeDetection(currentImageData, params.cannyLow, params.cannyHigh);
-          break;
-        case 'segmentation':
-          currentImageData = applySegmentation(currentImageData, params.segmentTolerance, params.segmentMinSize, params.colorScheme);
-          break;
-        case 'contrast':
-          currentImageData = applyContrast(currentImageData, params.contrastValue);
-          break;
-        case 'brightness':
-          currentImageData = applyBrightness(currentImageData, params.brightnessValue);
-          break;
-        case 'sharpen':
-          currentImageData = applySharpen(currentImageData, params.sharpnessValue);
-          break;
-        case 'invert':
-          currentImageData = applyInvert(currentImageData);
-          break;
-        case 'transparency':
-          if (params.selectedColor) {
-            // Use a deep copy of the color to avoid reference issues
-            const colorCopy = {...params.selectedColor};
-            currentImageData = applyColorTransparency(currentImageData, colorCopy, params.toleranceValue);
-          }
-          break;
 
-		case 'rotation':
-			currentImageData = applyRotation(currentImageData, params.rotationAngle);
-			break;
-        default:
-          // Do nothing for unknown transforms
-          break;
-      }
-      
-      addLog(`REAPPLYING: ${transform.type.toUpperCase()}_TRANSFORM`);
-    }
-    
-    // Display the final result
-    const processedCanvas = processedCanvasRef.current;
-    processedCanvas.width = canvas.width;
-    processedCanvas.height = canvas.height;
-    const processedCtx = processedCanvas.getContext('2d');
-    processedCtx.putImageData(currentImageData, 0, 0);
-    
-    setProcessedImage(processedCanvas.toDataURL('image/png'));
-    
-    // Trigger enhanced glitch effect
-    setGlitchEffect(true);
-    //setGlitchType(['horizontal', 'pixelate', 'chromatic', 'noise', 'flicker'][Math.floor(Math.random() * 5)]);
-    setGlitchIntensity(Math.random() * 0.6 + 0.4); // Between 0.4 and 1.0
-    setTimeout(() => setGlitchEffect(false), 300);
+  const applyTransform = () => {
+    if (!originalImage || !draftRunnable || busy) return;
+    const step = { type: draft.type, label: algorithmLabel(draft.type), params: draft.params };
+    addLog(`EXECUTING: ${step.type.toUpperCase()}_TRANSFORM`);
+    runBusy(() => {
+      setActiveTransforms(prev => [...prev, step]);
+      setCurrentAlgorithm('');
+      setManualPreviewKey(null);
+      triggerGlitch();
+    });
   };
-  
-  // Save the processed image
+
+  const removeTransform = (index) => {
+    if (busy) return;
+    addLog(`REMOVING: ${activeTransforms[index].type.toUpperCase()}_TRANSFORM`);
+    runBusy(() => {
+      setActiveTransforms(prev => prev.filter((_, i) => i !== index));
+      triggerGlitch();
+    });
+  };
+
+  const requestPreview = () => {
+    if (busy || manualPreviewKey === draftKey) return;
+    runBusy(() => setManualPreviewKey(draftKey));
+  };
+
   const saveImage = () => {
-    if (processedImage) {
-      addLog('EXPORTING PROCESSED IMAGE...');
+    if (!committedData) return;
+    addLog('EXPORTING PROCESSED IMAGE...');
+    const canvas = document.createElement('canvas');
+    canvas.width = committedData.width;
+    canvas.height = committedData.height;
+    canvas.getContext('2d').putImageData(committedData, 0, 0);
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      link.href = processedImage;
-      link.download = 'processed.png';
+      link.href = url;
+      link.download = `${fileName}-transformed.png`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      addLog('FILE SAVED SUCCESSFULLY');
-    }
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setConsoleLog(prev => [...prev, 'FILE SAVED SUCCESSFULLY']);
+    }, 'image/png');
   };
-  
-  // Reset all transformations
+
   const resetAll = () => {
     setActiveTransforms([]);
-    setProcessedImage(null);
-    setCurrentAlgorithm('grayscale');
+    setCurrentAlgorithm('');
     setThresholdValue(128);
     setCannyLow(50);
     setCannyHigh(150);
@@ -399,134 +330,53 @@ const App = () => {
     setSharpnessValue(5);
     setToleranceValue(30);
     setSelectedColor(null);
-	setRotationAngle(0);
+    setRotationAngle(0);
     addLog('SYSTEM RESET COMPLETE');
   };
 
-  // Render the parameter controls based on current algorithm
+  // Close the colour picker with Escape
+  useEffect(() => {
+    if (!showColorPicker) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') setShowColorPicker(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showColorPicker]);
+
+  // ---- Rendering --------------------------------------------------------
+
   const renderParameterControls = () => {
-    switch(currentAlgorithm) {
-		case 'threshold':
-			return (
-				<div>
-					<div className="flex justify-between text-xs mb-1">
-					<span>Threshold Value: {thresholdValue}</span>
-					<span>[0:255]</span>
-				</div>
-				<input
-					type="range"
-					min="0"
-					max="255"
-					value={thresholdValue}
-					onChange={(e) => setThresholdValue(parseInt(e.target.value))}
-					className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-				/>
-				</div>
-			);
-        
-		case 'rotation':
-			return (
-			  <div>
-				<div className="flex justify-between text-xs mb-1">
-				  <span>Rotation Angle: {rotationAngle}°</span>
-				  <span>[-180:180]</span>
-				</div>
-				<input
-				  type="range"
-				  min="-180"
-				  max="180"
-				  value={rotationAngle}
-				  onChange={(e) => setRotationAngle(parseInt(e.target.value))}
-				  className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-				/>
-				<div className="flex justify-between mt-2">
-				  <button
-					onClick={() => setRotationAngle(rotationAngle - 90)}
-					className="px-2 py-1 text-xs bg-black hover:bg-gray-800 text-green-400 border border-green-500"
-				  >
-					-90°
-				  </button>
-				  <button
-					onClick={() => setRotationAngle(0)}
-					className="px-2 py-1 text-xs bg-black hover:bg-gray-800 text-green-400 border border-green-500"
-				  >
-					Reset
-				  </button>
-				  <button
-					onClick={() => setRotationAngle(rotationAngle + 90)}
-					className="px-2 py-1 text-xs bg-black hover:bg-gray-800 text-green-400 border border-green-500"
-				  >
-					+90°
-				  </button>
-				</div>
-			  </div>
-			);
+    switch (currentAlgorithm) {
+      case '':
+        return <div className="text-green-500 text-xs py-2">Select an algorithm to configure it</div>;
+
+      case 'threshold':
+        return <Slider label="Threshold Value" value={thresholdValue} min={0} max={255} onChange={setThresholdValue} />;
+
+      case 'rotation':
+        return (
+          <div>
+            <Slider label="Rotation Angle (°, clockwise)" value={rotationAngle} min={-180} max={180} onChange={setRotationAngle} />
+            <div className="flex justify-between">
+              <button onClick={() => setRotationAngle(normalizeAngle(rotationAngle - 90))} className={smallButton}>-90°</button>
+              <button onClick={() => setRotationAngle(0)} className={smallButton}>Reset</button>
+              <button onClick={() => setRotationAngle(normalizeAngle(rotationAngle + 90))} className={smallButton}>+90°</button>
+            </div>
+          </div>
+        );
 
       case 'canny':
         return (
           <>
-            <div className="mb-3">
-              <div className="flex justify-between text-xs mb-1">
-                <span>Low Threshold: {cannyLow}</span>
-                <span>[0:255]</span>
-              </div>
-              <input
-                type="range"
-                min="0"
-                max="255"
-                value={cannyLow}
-                onChange={(e) => setCannyLow(parseInt(e.target.value))}
-                className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-              />
-            </div>
-            <div>
-              <div className="flex justify-between text-xs mb-1">
-                <span>High Threshold: {cannyHigh}</span>
-                <span>[0:255]</span>
-              </div>
-              <input
-                type="range"
-                min="0"
-                max="255"
-                value={cannyHigh}
-                onChange={(e) => setCannyHigh(parseInt(e.target.value))}
-                className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-              />
-            </div>
+            <Slider label="Low Threshold" value={cannyLow} min={0} max={255} onChange={setCannyLow} />
+            <Slider label="High Threshold" value={cannyHigh} min={0} max={255} onChange={setCannyHigh} />
           </>
         );
-        
+
       case 'segmentation':
         return (
           <>
-            <div className="mb-3">
-              <div className="flex justify-between text-xs mb-1">
-                <span>Segment Tolerance: {segmentTolerance}</span>
-                <span>[5:50]</span>
-              </div>
-              <input
-                type="range"
-                min="5"
-                max="50"
-                value={segmentTolerance}
-                onChange={(e) => setSegmentTolerance(parseInt(e.target.value))}
-                className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-              />
-            </div>
-            <div className="mb-3">
-              <div className="flex justify-between text-xs mb-1">
-                <span>Minimum Segment Size: {segmentMinSize}</span>
-                <span>[10:500]</span>
-              </div>
-              <input
-                type="range"
-                min="10"
-                max="500"
-                value={segmentMinSize}
-                onChange={(e) => setSegmentMinSize(parseInt(e.target.value))}
-                className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-              />
-            </div>
+            <Slider label="Segment Tolerance" value={segmentTolerance} min={5} max={50} onChange={setSegmentTolerance} />
+            <Slider label="Minimum Segment Size" value={segmentMinSize} min={10} max={500} onChange={setSegmentMinSize} />
             <div className="mb-2">
               <div className="text-xs mb-1">Color Scheme:</div>
               <div className="relative">
@@ -535,145 +385,99 @@ const App = () => {
                   onChange={(e) => setColorScheme(e.target.value)}
                   className="w-full bg-black text-green-400 border border-green-500 py-1 px-2 text-xs appearance-none"
                 >
-                  {colorSchemeOptions.map(option => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
+                  {COLOR_SCHEMES.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
                   ))}
                 </select>
-                <div className="absolute right-2 top-1/2 transform -translate-y-1/2 text-green-500 text-xs">
-                  ▼
-                </div>
+                <div className="absolute right-2 top-1/2 transform -translate-y-1/2 text-green-500 text-xs">▼</div>
               </div>
             </div>
           </>
         );
-      
+
       case 'contrast':
-        return (
-          <div>
-            <div className="flex justify-between text-xs mb-1">
-              <span>Contrast: {contrastValue}</span>
-              <span>[0:200]</span>
-            </div>
-            <input
-              type="range"
-              min="0"
-              max="200"
-              value={contrastValue}
-              onChange={(e) => setContrastValue(parseInt(e.target.value))}
-              className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-            />
-          </div>
-        );
-        
+        return <Slider label="Contrast" value={contrastValue} min={0} max={200} onChange={setContrastValue} />;
+
       case 'brightness':
-        return (
-          <div>
-            <div className="flex justify-between text-xs mb-1">
-              <span>Brightness: {brightnessValue}</span>
-              <span>[0:200]</span>
-            </div>
-            <input
-              type="range"
-              min="0"
-              max="200"
-              value={brightnessValue}
-              onChange={(e) => setBrightnessValue(parseInt(e.target.value))}
-              className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-            />
-          </div>
-        );
-        
+        return <Slider label="Brightness" value={brightnessValue} min={0} max={200} onChange={setBrightnessValue} />;
+
       case 'sharpen':
-        return (
-          <div>
-            <div className="flex justify-between text-xs mb-1">
-              <span>Sharpness: {sharpnessValue}</span>
-              <span>[0:10]</span>
-            </div>
-            <input
-              type="range"
-              min="0"
-              max="10"
-              value={sharpnessValue}
-              onChange={(e) => setSharpnessValue(parseInt(e.target.value))}
-              className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-            />
-          </div>
-        );
-      
+        return <Slider label="Sharpness" value={sharpnessValue} min={0} max={10} onChange={setSharpnessValue} />;
+
       case 'transparency':
         return (
           <>
+            <Slider label="Tolerance" value={toleranceValue} min={0} max={100} onChange={setToleranceValue} />
             <div>
-              <div className="flex justify-between text-xs mb-1">
-                <span>Tolerance: {toleranceValue}</span>
-                <span>[0:100]</span>
-              </div>
-              <input
-                type="range"
-                min="0"
-                max="100"
-                value={toleranceValue}
-                onChange={(e) => setToleranceValue(parseInt(e.target.value))}
-                className="w-full h-2 bg-gray-700 rounded-full appearance-none cursor-pointer"
-              />
-            </div>
-            <div className="mt-3">
               <div className="text-xs mb-1">Selected Color:</div>
               {selectedColor ? (
                 <div className="flex items-center">
-                  <div 
-                    className="w-6 h-6 border border-gray-600 mr-2" 
-                    style={{ 
-                      backgroundColor: `rgb(${selectedColor.r}, ${selectedColor.g}, ${selectedColor.b})` 
-                    }}
+                  <div
+                    className="w-6 h-6 border border-gray-600 mr-2"
+                    style={{ backgroundColor: `rgb(${selectedColor.r}, ${selectedColor.g}, ${selectedColor.b})` }}
                   />
-                  <span className="text-xs">
-                    RGB({selectedColor.r}, {selectedColor.g}, {selectedColor.b})
-                  </span>
+                  <span className="text-xs">RGB({selectedColor.r}, {selectedColor.g}, {selectedColor.b})</span>
                 </div>
               ) : (
                 <div className="text-xs text-red-400">No color selected</div>
               )}
             </div>
-            <button
-              onClick={() => setShowColorPicker(true)}
-              className="mt-2 px-3 py-1 text-xs bg-black hover:bg-gray-800 text-green-400 border border-green-500"
-            >
+            <button onClick={() => setShowColorPicker(true)} className={`mt-2 ${smallButton}`}>
               Pick Color from Image
             </button>
           </>
         );
-        
+
       default:
-        return (
-          <div className="text-green-500 text-xs py-2">
-            No parameters required for this transform
-          </div>
-        );
+        return <div className="text-green-500 text-xs py-2">No parameters required for this transform</div>;
     }
   };
 
+  const outputStatus = busy
+    ? 'PROCESSING...'
+    : showingOriginal
+    ? 'SHOWING ORIGINAL'
+    : isPreviewing
+      ? `PREVIEW: ${algorithmLabel(currentAlgorithm)} (not applied)`
+      : activeTransforms.length > 0
+        ? `${activeTransforms.length} STEP${activeTransforms.length > 1 ? 'S' : ''} APPLIED`
+        : 'NO TRANSFORMS APPLIED';
+
+  const compareHandlers = {
+    onPointerDown: () => setShowingOriginal(true),
+    onPointerUp: () => setShowingOriginal(false),
+    onPointerLeave: () => setShowingOriginal(false),
+    onKeyDown: (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); setShowingOriginal(true); } },
+    onKeyUp: () => setShowingOriginal(false),
+    onBlur: () => setShowingOriginal(false)
+  };
+
   return (
-    <div className="min-h-screen bg-black text-green-400 font-mono relative overflow-hidden">
+    <div
+      className="min-h-screen bg-black text-green-400 font-mono relative overflow-hidden"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); }}
+    >
       {/* Header */}
       <header className="border-b border-green-500 p-4 mb-0">
         <div className="flex justify-between items-center">
-        <div className="flex items-center">
-          {/* Removed colored dots */}
+          <div className="w-32" />
+          <h1 className="text-2xl font-bold tracking-wider text-center uppercase flex-1">
+            Image Transformer
+          </h1>
+          <div className="w-32 flex justify-end">
+            <button
+              onClick={() => setEffectsEnabled(v => !v)}
+              aria-pressed={effectsEnabled}
+              title="Toggle flicker, glitch and scanline effects"
+              className="text-xs border border-green-500 px-2 py-1 hover:bg-gray-800"
+            >
+              FX: {effectsEnabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
         </div>
-        <h1 className="text-2xl font-bold tracking-wider text-center uppercase flex-1">
-          Image Transformer
-        </h1>
-        <div className="text-xs">
-          <div className="animate-pulse">[SYSTEM ACTIVE]</div>
-        </div>
-      </div>
       </header>
-      
-      {/* Main content */}
+
       <div className="flex flex-col md:flex-row">
         {/* Left panel - controls */}
         <div className="w-full md:w-2/5 bg-gray-900 border-r border-green-500">
@@ -682,10 +486,8 @@ const App = () => {
               <span>COMMAND_INTERFACE</span>
               <span>█</span>
             </div>
-            
             <div className="p-4">
-              {/* Console Log */}
-              <div className="bg-black border border-green-500 p-2 h-32 overflow-auto text-xs mb-4">
+              <div ref={consoleRef} className="bg-black border border-green-500 p-2 h-32 overflow-auto text-xs mb-4">
                 {consoleLog.map((log, index) => (
                   <div key={index} className="text-green-400">
                     <span className="text-green-600">{'>'}</span> {log}
@@ -694,356 +496,217 @@ const App = () => {
               </div>
             </div>
           </div>
-          
+
           {/* File Acquisition */}
           <div className="border-b border-green-500">
-            <div className="bg-gray-800 text-green-400 px-2 py-1">
-              {'> FILE_ACQUISITION'}
-            </div>
+            <div className="bg-gray-800 text-green-400 px-2 py-1">{'> FILE_ACQUISITION'}</div>
             <div className="p-2">
-              <label className="flex justify-center px-4 py-2 bg-black hover:bg-gray-800 text-green-400 border border-green-500 cursor-pointer">
+              <label className="flex flex-col items-center px-4 py-2 bg-black hover:bg-gray-800 text-green-400 border border-green-500 cursor-pointer">
                 <span className="text-xs">[ SELECT TARGET IMAGE ]</span>
+                <span className="text-xs text-green-700">or drop an image anywhere</span>
                 <input type="file" className="hidden" accept="image/*" onChange={handleImageUpload} />
               </label>
+              <div className="text-xs text-green-700 mt-2 text-center">
+                Images are processed locally in your browser and never uploaded.
+              </div>
             </div>
           </div>
-          
-          {/* Algorithm Selection - Only show if image is loaded */}
+
           {originalImage && (
-            <div className="border-b border-green-500">
-              <div className="bg-gray-800 text-green-400 px-2 py-1">
-                {'> SELECT_ALGORITHM'}
-              </div>
-              <div className="p-2">
-                <div className="relative">
-                  <select
-                    value={currentAlgorithm}
-                    onChange={(e) => setCurrentAlgorithm(e.target.value)}
-                    className="w-full bg-black text-green-400 border border-green-500 p-2 appearance-none"
-                  >
-                    {algorithmOptions.map(option => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                  <div className="absolute right-2 top-1/2 transform -translate-y-1/2 text-green-500">
-                    ▼
+            <>
+              {/* Algorithm Selection */}
+              <div className="border-b border-green-500">
+                <div className="bg-gray-800 text-green-400 px-2 py-1">{'> SELECT_ALGORITHM'}</div>
+                <div className="p-2">
+                  <div className="relative">
+                    <select
+                      value={currentAlgorithm}
+                      onChange={(e) => setCurrentAlgorithm(e.target.value)}
+                      aria-label="Algorithm"
+                      className="w-full bg-black text-green-400 border border-green-500 p-2 appearance-none"
+                    >
+                      <option value="">-- choose a transform --</option>
+                      {ALGORITHMS.map(option => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                    <div className="absolute right-2 top-1/2 transform -translate-y-1/2 text-green-500">▼</div>
                   </div>
+                  <label className="flex items-center gap-2 text-xs mt-2 cursor-pointer">
+                    <input type="checkbox" checked={livePreview} onChange={(e) => setLivePreview(e.target.checked)} />
+                    Live preview
+                  </label>
                 </div>
               </div>
-            </div>
-          )}
-          
-          {/* Algorithm Parameters - Only show if image is loaded */}
-          {originalImage && (
-            <div className="border-b border-green-500">
-              <div className="bg-gray-800 text-green-400 px-2 py-1">
-                {'> ALGORITHM_PARAMETERS'}
+
+              {/* Algorithm Parameters */}
+              <div className="border-b border-green-500">
+                <div className="bg-gray-800 text-green-400 px-2 py-1">{'> ALGORITHM_PARAMETERS'}</div>
+                <div className="p-4 bg-gray-900">
+                  {renderParameterControls()}
+                  {isManualPreview && (
+                    <div className="text-xs text-green-700 mt-2">Slow on large images: press PREVIEW to see the result.</div>
+                  )}
+                </div>
               </div>
-              <div className="p-4 bg-gray-900">
-                {renderParameterControls()}
+
+              {/* Execute */}
+              <div className="border-b border-green-500">
+                {isManualPreview && draftRunnable && (
+                  <button
+                    onClick={requestPreview}
+                    disabled={busy || manualPreviewKey === draftKey}
+                    className="w-full py-2 bg-black text-yellow-400 hover:bg-gray-800 border-b border-green-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                    title="This algorithm is slow on large images, so it previews on demand"
+                  >
+                    [ PREVIEW ]
+                  </button>
+                )}
+                <button
+                  onClick={applyTransform}
+                  disabled={!draftRunnable || busy}
+                  className="w-full py-2 bg-black text-green-400 hover:bg-gray-800 border-none disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  [ APPLY_TRANSFORM ]
+                </button>
               </div>
-            </div>
+            </>
           )}
-          
-          {/* Execute Transform Button - Only show if image is loaded */}
-          {originalImage && (
-            <div className="border-b border-green-500">
-              <button
-                onClick={applyTransform}
-                disabled={currentAlgorithm === 'transparency' && !selectedColor}
-                className="w-full py-2 bg-black text-green-400 hover:bg-gray-800 border-none disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                [ EXECUTE_TRANSFORM ]
-              </button>
-            </div>
-          )}
-          
-          {/* Active Transforms - Only show if there are active transforms */}
+
+          {/* Active Transforms */}
           {activeTransforms.length > 0 && (
             <div>
-              <div className="bg-gray-800 text-green-400 px-2 py-1">
-                {'> ACTIVE_TRANSFORMS'}
-              </div>
+              <div className="bg-gray-800 text-green-400 px-2 py-1">{'> ACTIVE_TRANSFORMS'}</div>
               <div className="p-2">
                 {activeTransforms.map((transform, index) => (
-                  <div key={index} className="flex justify-between bg-black border border-green-500 p-2 mb-2">
-                    <span className="text-xs">{index + 1} :: {transform.label}</span>
+                  <div key={index} className="flex justify-between items-center bg-black border border-green-500 p-2 mb-2">
+                    <span className="text-xs">
+                      {index + 1} :: {transform.label}
+                      {describeParams(transform.type, transform.params) && (
+                        <span className="text-green-700"> ({describeParams(transform.type, transform.params)})</span>
+                      )}
+                    </span>
                     <button
                       onClick={() => removeTransform(index)}
+                      aria-label={`Remove step ${index + 1}`}
                       className="text-red-500 border border-red-500 px-1 text-xs"
                     >
                       [X]
                     </button>
                   </div>
                 ))}
-                
-                {/* Reset all button */}
-                {activeTransforms.length > 0 && (
-                  <button
-                    onClick={resetAll}
-                    className="w-full mt-2 py-2 bg-black text-red-400 hover:bg-red-900 border border-red-500"
-                  >
-                    [ RESET_SYSTEM ]
-                  </button>
-                )}
+                <button
+                  onClick={resetAll}
+                  className="w-full mt-2 py-2 bg-black text-red-400 hover:bg-red-900 border border-red-500"
+                >
+                  [ RESET_SYSTEM ]
+                </button>
               </div>
             </div>
           )}
         </div>
-        
+
         {/* Right panel - images */}
         <div className="w-full md:w-3/5">
-          {/* Original Image */}
+          {/* Original (thumbnail) */}
           <div className="border-b border-blue-500 relative">
             <div className="bg-blue-500 text-black px-2 flex justify-between">
               <span>SOURCE_MATRIX</span>
-              <span>▣</span>
+              <span>{originalImage ? `${originalImage.width}×${originalImage.height}` : '▣'}</span>
             </div>
-            
-            <div className="flex items-center justify-center bg-gray-900 p-4" style={{ minHeight: '250px' }}>
-              <canvas ref={canvasRef} className="hidden" />
-              
+            <div className="flex items-center justify-center bg-gray-900 p-4" style={{ minHeight: '120px' }}>
               {originalImage ? (
-                <div className="grid inline-block border border-blue-500 p-1">
-                  <img 
-                    src={originalImage.src} 
-                    alt="Original" 
-                    className="max-w-full h-auto mx-auto"
-                    style={{ maxHeight: '250px' }}
-                  />
+                <div className="inline-block border border-blue-500 p-1">
+                  <img src={originalImage.src} alt="Original" className="max-w-full h-auto mx-auto" style={{ maxHeight: '160px' }} />
                 </div>
               ) : (
                 <div className="border border-dashed border-blue-500 p-8 text-center">
                   <div className="text-blue-400">NO_INPUT_DETECTED</div>
-                  <div className="text-xs text-blue-300 mt-2">WAITING FOR TARGET IMAGE</div>
+                  <div className="text-xs text-blue-300 mt-2">SELECT OR DROP A TARGET IMAGE</div>
                 </div>
               )}
             </div>
           </div>
-          
-          {/* Processed Image */}
+
+          {/* Output viewer */}
           <div className="border-b border-green-500 relative">
             <div className="bg-green-500 text-black px-2 flex justify-between">
               <span>PROCESSED_OUTPUT</span>
-              <span>▣</span>
+              <span>{outputData ? `${outputData.width}×${outputData.height}` : '▣'}</span>
             </div>
-            
-            <div className="flex items-center justify-center bg-gray-900 p-4 relative" style={{ minHeight: '250px' }}>
-              <canvas ref={processedCanvasRef} className="hidden" />
-              
-              {processedImage ? (
-                <div className="grid inline-block border border-green-500 p-1">
-                  <img 
-                    src={processedImage} 
-                    alt="Processed" 
-                    className="max-w-full h-auto mx-auto"
-                    style={{ maxHeight: '250px' }}
+
+            {outputData && (
+              <div className="flex flex-wrap items-center gap-2 px-2 py-1 bg-gray-800 text-xs">
+                <span className={busy || (isPreviewing && !showingOriginal) ? 'text-yellow-400' : 'text-green-400'}>
+                  {outputStatus}
+                </span>
+                <div className="flex-1" />
+                <button {...compareHandlers} className={`${smallButton} select-none`} title="Hold to see the original image">
+                  HOLD TO COMPARE
+                </button>
+                <button onClick={() => setZoomMode(m => (m === 'fit' ? 'actual' : 'fit'))} className={smallButton}>
+                  {zoomMode === 'fit' ? 'ZOOM: FIT' : 'ZOOM: 100%'}
+                </button>
+                <button
+                  onClick={saveImage}
+                  disabled={activeTransforms.length === 0}
+                  title={isPreviewing ? 'Exports applied steps only; apply the preview to include it' : 'Download as PNG'}
+                  className={`${smallButton} disabled:opacity-50 disabled:cursor-not-allowed`}
+                >
+                  EXPORT PNG
+                </button>
+              </div>
+            )}
+
+            <div className="bg-gray-900 p-4">
+              {outputData ? (
+                <div
+                  className={zoomMode === 'fit' ? 'flex justify-center' : 'overflow-auto'}
+                  style={zoomMode === 'actual' ? { maxHeight: '75vh' } : undefined}
+                >
+                  <ImageCanvas
+                    imageData={outputData}
+                    className="checkerboard border border-green-500 block"
+                    style={zoomMode === 'fit'
+                      ? { maxWidth: '100%', maxHeight: '70vh', objectFit: 'contain' }
+                      : { maxWidth: 'none' }}
                   />
                 </div>
               ) : (
-                <div className="border border-dashed border-green-500 p-8 text-center">
-                  <div className="text-green-400">NO_TRANSFORMS_APPLIED</div>
-                  <div className="text-xs text-green-300 mt-2">EXECUTE TRANSFORM ALGORITHM</div>
+                <div className="flex items-center justify-center" style={{ minHeight: '250px' }}>
+                  <div className="border border-dashed border-green-500 p-8 text-center">
+                    <div className="text-green-400">NO_TRANSFORMS_APPLIED</div>
+                    <div className="text-xs text-green-300 mt-2">LOAD AN IMAGE TO BEGIN</div>
+                  </div>
                 </div>
-              )}
-              
-              {processedImage && (
-                <button
-                  onClick={saveImage}
-                  className="absolute bottom-2 right-2 px-4 py-1 bg-black text-green-400 border border-green-500 text-xs hover:bg-gray-800"
-                >
-                  [ EXPORT_IMAGE ]
-                </button>
               )}
             </div>
           </div>
         </div>
       </div>
-      
-      {/* Footer */}
+
       <footer className="border-t border-green-500 p-2 text-xs flex justify-between">
         <div>SYS.STATUS: OPERATIONAL</div>
-        <div className="flex gap-4">
-          <div className="text-xs animate-pulse">[SYSTEM ACTIVE]</div>
-        </div>
+        <div className={effectsEnabled ? 'animate-pulse' : ''}>[SYSTEM ACTIVE]</div>
       </footer>
-      
-      {/* Advanced glitch effects */}
-      {glitchEffect && (
-        <>
-          {/* CRT screen failure effects */}
-          <div className="fixed inset-0 pointer-events-none" style={{ 
-            zIndex: 101,
-            backdropFilter: Math.random() > 0.7 ? `hue-rotate(${Math.random() * 180}deg)` : 'none',
-            animation: `crt-flicker ${0.05 + Math.random() * 0.2}s ease-in-out`,
-            background: `
-              linear-gradient(${Math.random() * 360}deg, 
-                rgba(0,255,0,${Math.random() * 0.1}) 0%, 
-                transparent ${10 + Math.random() * 20}%, 
-                rgba(255,0,0,${Math.random() * 0.1}) ${40 + Math.random() * 20}%,
-                transparent ${60 + Math.random() * 20}%,
-                rgba(0,0,255,${Math.random() * 0.1}) 100%)
-            `,
-            boxShadow: `0 0 ${glitchIntensity * 100}px rgba(255,255,255,0.1) inset`,
-            mixBlendMode: 'overlay'
-          }}></div>
-          
-          {/* Distortion wave */}
-          <div className="fixed inset-0 pointer-events-none" style={{ 
-            zIndex: 102,
-            backgroundImage: `repeating-linear-gradient(
-              ${Math.random() * 360}deg,
-              rgba(0,255,0,${0.05 + Math.random() * 0.1}) 0%,
-              transparent 1%,
-              transparent 2%,
-              rgba(255,0,0,${0.05 + Math.random() * 0.1}) 3%,
-              transparent 4%
-            )`,
-            backgroundSize: `${100 + Math.random() * 200}% ${100 + Math.random() * 200}%`,
-            animation: `wave-distortion ${0.2 + Math.random() * 0.5}s ease-in-out`,
-            opacity: 0.7 * glitchIntensity,
-            transform: `scale(${1 + Math.random() * 0.1}, ${1 + Math.random() * 0.2}) skewX(${(Math.random() - 0.5) * 10}deg)`,
-            mixBlendMode: 'overlay'
-          }}></div>
-          
-          {/* Horizontal scan line failure (multiple lines) */}
-          {[...Array(5 + Math.floor(glitchIntensity * 10))].map((_, i) => (
-            <div key={i} className="fixed pointer-events-none" style={{ 
-              zIndex: 103,
-              height: `${1 + Math.random() * 5}px`,
-              top: `${Math.random() * 100}%`,
-              left: 0,
-              right: 0,
-              opacity: 0.7,
-              backgroundColor: `rgba(255,255,255,${0.4 + Math.random() * 0.6})`,
-              transform: `translateY(${(Math.random() - 0.5) * 10}px) scaleY(${1 + Math.random() * 3})`,
-              mixBlendMode: 'overlay',
-              filter: `blur(${Math.random() * 0.5}px) brightness(${1 + Math.random() * 2})`,
-              animation: `scan-line-move ${0.05 + Math.random() * 0.2}s linear ${Math.random() * 0.2}s`
-            }}></div>
-          ))}
-          
-          {/* Random blocks of distortion */}
-          {[...Array(Math.floor(glitchIntensity * 4))].map((_, i) => (
-            <div key={`block-${i}`} className="fixed pointer-events-none" style={{ 
-              zIndex: 104,
-              height: `${10 + Math.random() * 40}px`,
-              width: `${20 + Math.random() * 200}px`,
-              top: `${Math.random() * 100}%`,
-              left: `${Math.random() * 100}%`,
-              transform: `translate(-50%, -50%) skew(${(Math.random() - 0.5) * 40}deg, ${(Math.random() - 0.5) * 20}deg)`,
-              backgroundColor: `rgba(${Math.random() * 255},${Math.random() * 255},${Math.random() * 255},${0.1 + Math.random() * 0.2})`,
-              boxShadow: `0 0 ${10 + Math.random() * 20}px rgba(255,255,255,0.5)`,
-              mixBlendMode: 'overlay',
-              animation: `block-glitch ${0.05 + Math.random() * 0.15}s ease-in-out infinite`
-            }}></div>
-          ))}
-          
-          {/* Text displacement effect */}
-          <div className="fixed inset-0 pointer-events-none flex items-center justify-center" style={{ 
-            zIndex: 105,
-            opacity: Math.random() > 0.7 ? 0.8 : 0,
-            animation: `text-displacement ${0.1 + Math.random() * 0.15}s ease-in-out`
-          }}>
-            <div className="text-green-500 font-mono text-2xl font-bold tracking-wider" 
-              style={{
-                textShadow: `
-                  ${(Math.random() - 0.5) * 20}px ${(Math.random() - 0.5) * 20}px 5px rgba(255,0,0,0.7),
-                  ${(Math.random() - 0.5) * 20}px ${(Math.random() - 0.5) * 20}px 5px rgba(0,255,0,0.7),
-                  ${(Math.random() - 0.5) * 20}px ${(Math.random() - 0.5) * 20}px 5px rgba(0,0,255,0.7)
-                `,
-                transform: `translate(${(Math.random() - 0.5) * 30}px, ${(Math.random() - 0.5) * 30}px)`,
-                filter: `blur(${Math.random() * 2}px)`
-              }}>
-              {Math.random() > 0.5 ? 'SIGNAL LOSS' : 'SYSTEM ERROR'}
-            </div>
-          </div>
-          
-          {/* Vertical hold effect */}
-          {Math.random() > 0.5 && (
-            <div className="fixed inset-0 pointer-events-none" style={{ 
-              zIndex: 106,
-              background: `linear-gradient(to bottom, 
-                transparent 0%, 
-                rgba(0,0,0,${0.3 * glitchIntensity}) ${50 - glitchIntensity * 20}%, 
-                transparent ${50 + glitchIntensity * 20}%, 
-                transparent 100%)`,
-              animation: `vertical-hold ${0.1 + Math.random() * 0.2}s ease-in-out`,
-              transform: `translateY(${(Math.random() - 0.5) * 100}px)`,
-              mixBlendMode: 'darken'
-            }}></div>
-          )}
-        </>
-      )}
-          
-      {/* Scanlines overlay */}
-      <div className="fixed inset-0 pointer-events-none" style={{
-        backgroundImage: 'repeating-linear-gradient(0deg, rgba(0,0,0,0.1), rgba(0,0,0,0.1) 1px, transparent 1px, transparent 2px)',
-        backgroundSize: '100% 2px',
-        opacity: 0.3,
-        zIndex: 100
-      }}></div>
-      
-      {/* CRT screen effect */}
-      <div className="fixed inset-0 pointer-events-none" style={{
-        background: 'radial-gradient(circle at center, transparent 50%, rgba(0,0,0,0.5) 150%)',
-        zIndex: 99
-      }}></div>
-      
-      {/* Color Picker Modal */}
-      {showColorPicker && (
-        <div className="fixed inset-0 bg-black bg-opacity-75 z-50 flex items-center justify-center">
+
+      {effectsEnabled && glitchEffect && <GlitchOverlay glitchIntensity={glitchIntensity} />}
+      {effectsEnabled && <CrtOverlay />}
+
+      {/* Color Picker Modal - picks from the image the transparency step would be applied to */}
+      {showColorPicker && committedData && (
+        <div className="fixed inset-0 bg-black bg-opacity-75 z-50 flex items-center justify-center" role="dialog" aria-label="Pick a color">
           <div className="bg-gray-900 border border-green-500 p-4 max-w-3xl max-h-full overflow-auto">
             <div className="flex justify-between mb-4">
               <h3 className="text-green-400">Pick a color from the image</h3>
-              <button 
-                onClick={() => setShowColorPicker(false)}
-                className="text-red-500 border border-red-500 px-2"
-              >
-                [X]
-              </button>
+              <button onClick={() => setShowColorPicker(false)} className="text-red-500 border border-red-500 px-2">[X]</button>
             </div>
-            
-            <div className="relative cursor-crosshair">
-              {/* Use the processed image if available, otherwise use the original image */}
-              <img 
-                src={processedImage || (originalImage ? originalImage.src : '')} 
-                alt="Pick color" 
-                onClick={(e) => {
-                  // Get canvas and context
-                  const canvas = document.createElement('canvas');
-                  const ctx = canvas.getContext('2d');
-                  
-                  // Use the processed image for the color picker if it exists
-                  const sourceImage = new Image();
-                  sourceImage.onload = () => {
-                    // Set canvas dimensions to match the source image
-                    canvas.width = sourceImage.width;
-                    canvas.height = sourceImage.height;
-                    ctx.drawImage(sourceImage, 0, 0);
-                    
-                    // Calculate position
-                    const rect = e.target.getBoundingClientRect();
-                    const x = Math.floor((e.clientX - rect.left) * (sourceImage.width / rect.width));
-                    const y = Math.floor((e.clientY - rect.top) * (sourceImage.height / rect.height));
-                    
-                    // Get color
-                    const pixel = ctx.getImageData(x, y, 1, 1).data;
-                    handlePickColor({
-                      r: pixel[0],
-                      g: pixel[1],
-                      b: pixel[2]
-                    });
-                  };
-                  
-                  // Set the source image to either the processed image or the original
-                  sourceImage.src = processedImage || originalImage.src;
-                }}
-                className="max-w-full max-h-[70vh] border border-gray-600"
-              />
-            </div>
+            <ImageCanvas
+              imageData={committedData}
+              onPick={handlePickColor}
+              className="checkerboard cursor-crosshair border border-gray-600 block"
+              style={{ maxWidth: '100%', maxHeight: '70vh' }}
+            />
           </div>
         </div>
       )}

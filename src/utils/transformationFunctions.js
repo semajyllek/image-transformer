@@ -1,66 +1,88 @@
 import { hsvToRgb } from './colorUtils';
 
 /**
- * Rotates an image by a specified angle around its center while keeping the original dimensions
- * 
+ * Normalizes an angle in degrees to the range (-180, 180].
+ */
+export const normalizeAngle = (angle) => {
+  let a = ((angle % 360) + 360) % 360;
+  if (a > 180) a -= 360;
+  return a;
+};
+
+/**
+ * Rotates an image clockwise by `angle` degrees. The output canvas grows to fit
+ * the rotated image, so nothing is cropped: multiples of 90 degrees swap
+ * width and height exactly (lossless), other angles expand to the bounding box
+ * and leave the new corners transparent.
+ *
  * @param {ImageData} imageData - The image data to process
- * @param {number} angle - Rotation angle in degrees (clockwise)
- * @returns {ImageData} The rotated image data with same dimensions as original
+ * @param {number} angle - Rotation angle in degrees (positive = clockwise)
+ * @returns {ImageData} The rotated image data (dimensions may differ from input)
  */
 export const applyRotation = (imageData, angle) => {
   const width = imageData.width;
   const height = imageData.height;
   const data = imageData.data;
-  
-  // Convert angle to radians
-  const radians = (angle * Math.PI) / 180;
-  
-  // Calculate the cosine and sine once
+  const a = normalizeAngle(angle);
+
+  // Exact, lossless paths for right angles
+  if (a === 0 || a === 90 || a === 180 || a === -90) {
+    const swap = a === 90 || a === -90;
+    const outW = swap ? height : width;
+    const outH = swap ? width : height;
+    const result = new ImageData(outW, outH);
+    const out = result.data;
+    for (let y = 0; y < outH; y++) {
+      for (let x = 0; x < outW; x++) {
+        let srcX, srcY;
+        if (a === 0) { srcX = x; srcY = y; }
+        else if (a === 90) { srcX = y; srcY = height - 1 - x; }
+        else if (a === 180) { srcX = width - 1 - x; srcY = height - 1 - y; }
+        else { srcX = width - 1 - y; srcY = x; } // -90 (counter-clockwise)
+        const s = (srcY * width + srcX) * 4;
+        const d = (y * outW + x) * 4;
+        out[d] = data[s];
+        out[d + 1] = data[s + 1];
+        out[d + 2] = data[s + 2];
+        out[d + 3] = data[s + 3];
+      }
+    }
+    return result;
+  }
+
+  // Arbitrary angle: expand canvas to the rotated bounding box
+  const radians = (a * Math.PI) / 180;
   const cos = Math.cos(radians);
   const sin = Math.sin(radians);
-  
-  // Create a new ImageData with the SAME dimensions as the original
-  const resultData = new ImageData(width, height);
-  
-  // Center of the image
-  const centerX = width / 2;
-  const centerY = height / 2;
-  
-  // Fill with black by default (black with full opacity)
-  for (let i = 0; i < resultData.data.length; i += 4) {
-    resultData.data[i] = 0;     // r
-    resultData.data[i + 1] = 0; // g
-    resultData.data[i + 2] = 0; // b
-    resultData.data[i + 3] = 255; // a (fully opaque black)
-  }
-  
-  // For each pixel in the destination image
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      // Calculate position relative to the center
-      const relX = x - centerX;
-      const relY = y - centerY;
-      
-      // Apply inverse rotation to find source pixel
-      const srcX = Math.round(relX * cos + relY * sin + centerX);
-      const srcY = Math.round(-relX * sin + relY * cos + centerY);
-      
-      // Check if the source pixel is within bounds
+  const outW = Math.ceil(Math.abs(width * cos) + Math.abs(height * sin));
+  const outH = Math.ceil(Math.abs(width * sin) + Math.abs(height * cos));
+  const result = new ImageData(outW, outH); // starts fully transparent
+  const out = result.data;
+
+  const cx = width / 2;
+  const cy = height / 2;
+  const outCx = outW / 2;
+  const outCy = outH / 2;
+
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      // Sample at pixel centres, applying the inverse (counter-clockwise) rotation
+      const relX = x + 0.5 - outCx;
+      const relY = y + 0.5 - outCy;
+      const srcX = Math.floor(relX * cos + relY * sin + cx);
+      const srcY = Math.floor(-relX * sin + relY * cos + cy);
       if (srcX >= 0 && srcX < width && srcY >= 0 && srcY < height) {
-        const srcIndex = (srcY * width + srcX) * 4;
-        const destIndex = (y * width + x) * 4;
-        
-        // Copy the pixel data
-        resultData.data[destIndex] = data[srcIndex];         // r
-        resultData.data[destIndex + 1] = data[srcIndex + 1]; // g
-        resultData.data[destIndex + 2] = data[srcIndex + 2]; // b
-        resultData.data[destIndex + 3] = data[srcIndex + 3]; // a
+        const s = (srcY * width + srcX) * 4;
+        const d = (y * outW + x) * 4;
+        out[d] = data[s];
+        out[d + 1] = data[s + 1];
+        out[d + 2] = data[s + 2];
+        out[d + 3] = data[s + 3];
       }
-      // If source pixel is out of bounds, it remains black (already filled above)
     }
   }
-  
-  return resultData;
+
+  return result;
 };
 
 
@@ -620,41 +642,37 @@ export const applySegmentation = (imageData, tolerance, minSize = 100, colorSche
     mergeMap[i] = i; // Initially, each segment points to itself
   }
   
-  // Find small segments and merge them
+  // Collect the raw neighbouring segment ids of every small segment in ONE pass
+  // over the image (previously the whole image was rescanned per small segment,
+  // which took minutes on multi-megapixel photos).
+  const smallNeighbors = new Map();
+  for (let i = 0; i < currentSegment; i++) {
+    if (segmentSizes[i] < minSize) smallNeighbors.set(i, new Set());
+  }
+  if (smallNeighbors.size > 0) {
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const seg = segmentMap[y * width + x];
+        const set = smallNeighbors.get(seg);
+        if (!set) continue;
+        if (x > 0) set.add(segmentMap[y * width + x - 1]);
+        if (x < width - 1) set.add(segmentMap[y * width + x + 1]);
+        if (y > 0) set.add(segmentMap[(y - 1) * width + x]);
+        if (y < height - 1) set.add(segmentMap[(y + 1) * width + x]);
+      }
+    }
+  }
+
+  // Find small segments and merge them (in segment order, as before)
   for (let i = 0; i < currentSegment; i++) {
     if (segmentSizes[i] < minSize) {
-      // Find neighbors of this segment
       const neighbors = new Set();
-      
-      // Look for neighbors in the segment map
-      for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-          const index = y * width + x;
-          
-          if (segmentMap[index] === i) {
-            // Check neighboring pixels
-            const directions = [
-              [-1, 0], [1, 0], [0, -1], [0, 1]
-            ];
-            
-            for (let j = 0; j < directions.length; j++) {
-              const nx = x + directions[j][0];
-              const ny = y + directions[j][1];
-              
-              // Skip if out of bounds
-              if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
-                continue;
-              }
-              
-              const neighborSegment = segmentMap[ny * width + nx];
-              if (neighborSegment !== i && neighborSegment !== -1) {
-                neighbors.add(mergeMap[neighborSegment]);
-              }
-            }
-          }
+      smallNeighbors.get(i).forEach(neighborSegment => {
+        if (neighborSegment !== i && neighborSegment !== -1) {
+          neighbors.add(mergeMap[neighborSegment]);
         }
-      }
-      
+      });
+
       // Find closest neighbor by color
       let bestNeighbor = -1;
       let minColorDiff = Infinity;
